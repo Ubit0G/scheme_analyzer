@@ -2,44 +2,61 @@
 """
 Финальный скрипт векторизации чертежей.
 
-Методы:
+Метод:
 1. Локальный (Canny + Hough) - работает оффлайн
-2. LETR через HuggingFace Spaces API - лучшее качество
 
-Использование:
-    python vectorize_drawing.py input.png output.dxf [--method local|letr]
+Текущий режим работы зашит в коде (запуск без параметров):
+
+    python vectorize_drawing.py
+
+Параметры по умолчанию можно изменить в блоке констант ниже.
 """
+
+import os
+import math
+from dataclasses import dataclass
+from typing import List, Tuple
 
 import cv2
 import numpy as np
 import ezdxf
 from ezdxf import units
-from typing import List, Tuple, Optional
-from dataclasses import dataclass
-import argparse
-import math
-import json
-import os  # для генерации путей промежуточных картинок
 
+
+# ============================================================
+# КОНСТАНТЫ ПО УМОЛЧАНИЮ 
+# ============================================================
+
+INPUT_IMAGE: str = "test3.png"       
+OUTPUT_DXF: str = "plan11000.dxf"     
+METHOD: str = "local"                
+SCALE: float = 10.0                   
+MIN_LINE_LENGTH: float = 2.0   
+VISUALIZE: bool = True             
+
+
+# ============================================================
+# МОДЕЛЬ ЛИНИИ
+# ============================================================
 
 @dataclass
 class Line:
-    """Линия"""
+    """Линия на изображении (в пикселях)."""
     x1: float
     y1: float
     x2: float
     y2: float
     layer: str = "Контур"
-    
+
     @property
     def length(self) -> float:
-        return math.sqrt((self.x2-self.x1)**2 + (self.y2-self.y1)**2)
-    
+        return math.sqrt((self.x2 - self.x1) ** 2 + (self.y2 - self.y1) ** 2)
+
     @property
     def is_horizontal(self) -> bool:
         angle = math.degrees(math.atan2(self.y2 - self.y1, self.x2 - self.x1)) % 180
         return angle < 10 or angle > 170
-    
+
     @property
     def is_vertical(self) -> bool:
         angle = math.degrees(math.atan2(self.y2 - self.y1, self.x2 - self.x1)) % 180
@@ -51,8 +68,8 @@ class Line:
 # ============================================================
 
 def extract_lines_local(
-    image_path: str, 
-    min_length: float = 1,
+    image_path: str,
+    min_length: float = 1.0,
     orthogonal_only: bool = True,
     debug_steps: bool = False
 ) -> Tuple[List[Line], float, float]:
@@ -66,14 +83,15 @@ def extract_lines_local(
         - *_binary.png
         - *_cleaned.png
         - *_edges.png
+        - *_thin.png
     """
     image = cv2.imread(image_path)
     if image is None:
         raise ValueError(f"Cannot load image: {image_path}")
-    
+
     # Базовое имя файла для сохранения промежуточных картинок
     base_path, _ = os.path.splitext(image_path)
-    
+
     # 1. Перевод в градации серого
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
@@ -82,22 +100,27 @@ def extract_lines_local(
         gray_path = f"{base_path}_gray.png"
         cv2.imwrite(gray_path, gray)
         print(f"[DEBUG] Saved grayscale image: {gray_path}")
-    
+
     # 2. Бинаризация
     binary = cv2.adaptiveThreshold(
-        gray, 255,
+        gray,
+        255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
-        21, 12
+        21,
+        12,
     )
 
     if debug_steps:
         binary_path = f"{base_path}_binary.png"
         cv2.imwrite(binary_path, binary)
         print(f"[DEBUG] Saved binary image: {binary_path}")
-    
+
     # 3. Удаление мелких компонент (текст, шум)
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary,
+        connectivity=8
+    )
     cleaned = np.zeros_like(binary)
     for i in range(1, num_labels):
         area = stats[i, cv2.CC_STAT_AREA]
@@ -108,7 +131,7 @@ def extract_lines_local(
         cleaned_path = f"{base_path}_cleaned.png"
         cv2.imwrite(cleaned_path, cleaned)
         print(f"[DEBUG] Saved cleaned image: {cleaned_path}")
-    
+
     # 4. Canny (границы)
     edges = cv2.Canny(cleaned, 10, 150)
 
@@ -116,47 +139,54 @@ def extract_lines_local(
         edges_path = f"{base_path}_edges.png"
         cv2.imwrite(edges_path, edges)
         print(f"[DEBUG] Saved edges image: {edges_path}")
-    
+
+    # 5. Скелетизация (Zhang-Suen)
     thinned = skeletonize_zhang_suen(cleaned)
     if debug_steps:
-        cv2.imwrite(f"{base_path}_thin.png", thinned)
+        thin_path = f"{base_path}_thin.png"
+        cv2.imwrite(thin_path, thinned)
+        print(f"[DEBUG] Saved thin image: {thin_path}")
 
-    # 4. Хаф по скелету
-    hough_min_length = max(3, int(min_length / 2))
-
-    # 5. Хаф (поиск отрезков)
+    # 6. Хаф (поиск отрезков) по скелету
     hough_lines = cv2.HoughLinesP(
         thinned,
         rho=0.1,
-        theta=np.pi/360,
+        theta=np.pi / 360,
         threshold=5,
         minLineLength=1,
-        maxLineGap=10
+        maxLineGap=10,
     )
-    
-    lines = []
+
+    lines: List[Line] = []
     if hough_lines is not None:
         for hl in hough_lines:
             x1, y1, x2, y2 = hl[0]
-            
             line = Line(x1=float(x1), y1=float(y1), x2=float(x2), y2=float(y2))
-            
+
             # Фильтруем по ориентации
             if orthogonal_only and not (line.is_horizontal or line.is_vertical):
                 continue
-            
+
             if line.length >= min_length:
                 lines.append(line)
-    
-    # 6. Слияние близких параллельных линий
-    lines = merge_parallel_lines(lines, distance_threshold=4, gap_threshold=10)
-    
+
+    # 7. Слияние близких параллельных линий
+    lines = merge_parallel_lines(
+        lines,
+        distance_threshold=4,
+        gap_threshold=10,
+    )
+
+    # 8. Подтягивание концов линий
+    lines = snap_line_endpoints(lines, snap_threshold=3.0)
+
     return lines, float(w), float(h)
+
 
 def skeletonize_zhang_suen(binary: np.ndarray) -> np.ndarray:
     """
     Скелетизация бинарного изображения методом Zhang–Suen.
-    
+
     Ожидается:
         binary: uint8, 0 фон, 255 линия.
     Возвращает:
@@ -184,11 +214,11 @@ def skeletonize_zhang_suen(binary: np.ndarray) -> np.ndarray:
 
                 p2 = img[i - 1, j]
                 p3 = img[i - 1, j + 1]
-                p4 = img[i,     j + 1]
+                p4 = img[i, j + 1]
                 p5 = img[i + 1, j + 1]
                 p6 = img[i + 1, j]
                 p7 = img[i + 1, j - 1]
-                p8 = img[i,     j - 1]
+                p8 = img[i, j - 1]
                 p9 = img[i - 1, j - 1]
 
                 # B(p1) — число ненулевых соседей
@@ -225,11 +255,11 @@ def skeletonize_zhang_suen(binary: np.ndarray) -> np.ndarray:
 
                 p2 = img[i - 1, j]
                 p3 = img[i - 1, j + 1]
-                p4 = img[i,     j + 1]
+                p4 = img[i, j + 1]
                 p5 = img[i + 1, j + 1]
                 p6 = img[i + 1, j]
                 p7 = img[i + 1, j - 1]
-                p8 = img[i,     j - 1]
+                p8 = img[i, j - 1]
                 p9 = img[i - 1, j - 1]
 
                 bp1 = (p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9)
@@ -261,34 +291,48 @@ def skeletonize_zhang_suen(binary: np.ndarray) -> np.ndarray:
     return (img * 255).astype(np.uint8)
 
 
+# ============================================================
+# СЛИЯНИЕ И "СНАП" ЛИНИЙ
+# ============================================================
 
 def merge_parallel_lines(
     lines: List[Line],
-    distance_threshold: float = 4,
-    gap_threshold: float = 10
+    distance_threshold: float = 4.0,
+    gap_threshold: float = 10.0
 ) -> List[Line]:
     """
     Слияние близких параллельных линий.
+
     distance_threshold — «толщина стены», расстояние по перпендикуляру,
                          в пределах которого линии считаются одной.
     gap_threshold      — допустимый разрыв по длине между кусками одной линии.
     """
     if not lines:
         return []
-    
+
     horizontal = [l for l in lines if l.is_horizontal]
     vertical = [l for l in lines if l.is_vertical]
     other = [l for l in lines if not l.is_horizontal and not l.is_vertical]
-    
+
     merged: List[Line] = []
-    merged.extend(_merge_lines_group(horizontal, is_horizontal=True,
-                                     distance_threshold=distance_threshold,
-                                     gap_threshold=gap_threshold))
-    merged.extend(_merge_lines_group(vertical, is_horizontal=False,
-                                     distance_threshold=distance_threshold,
-                                     gap_threshold=gap_threshold))
+    merged.extend(
+        _merge_lines_group(
+            horizontal,
+            is_horizontal=True,
+            distance_threshold=distance_threshold,
+            gap_threshold=gap_threshold,
+        )
+    )
+    merged.extend(
+        _merge_lines_group(
+            vertical,
+            is_horizontal=False,
+            distance_threshold=distance_threshold,
+            gap_threshold=gap_threshold,
+        )
+    )
     merged.extend(other)
-    
+
     return merged
 
 
@@ -298,88 +342,198 @@ def _merge_lines_group(
     distance_threshold: float,
     gap_threshold: float
 ) -> List[Line]:
-    """Слияние группы линий одной ориентации."""
+    """
+    Слияние группы линий одной ориентации.
+
+    distance_threshold — допуск по перпендикулярной координате (Y для горизонталей, X для вертикалей)
+    gap_threshold      — максимальный разрыв по основной оси (X или Y),
+                         при котором куски считаем одной линией.
+    """
     if not lines:
         return []
-    
-    from collections import defaultdict
-    groups = defaultdict(list)
-    
-    # Группировка по перпендикулярной координате
-    for line in lines:
+
+    segments = []
+    for l in lines:
         if is_horizontal:
-            center = (line.y1 + line.y2) / 2.0
+            y_c = 0.5 * (l.y1 + l.y2)
+            x1 = min(l.x1, l.x2)
+            x2 = max(l.x1, l.x2)
+            segments.append({"perp": y_c, "start": x1, "end": x2})
         else:
-            center = (line.x1 + line.x2) / 2.0
-        key = round(center / distance_threshold) * distance_threshold
-        groups[key].append(line)
-    
-    merged: List[Line] = []
-    
-    for key, group in groups.items():
-        if len(group) == 1:
-            merged.append(group[0])
+            x_c = 0.5 * (l.x1 + l.x2)
+            y1 = min(l.y1, l.y2)
+            y2 = max(l.y1, l.y2)
+            segments.append({"perp": x_c, "start": y1, "end": y2})
+
+    # Сортируем по перпендикулярной координате, потом по началу
+    segments.sort(key=lambda s: (s["perp"], s["start"]))
+
+    merged_segments: List[Line] = []
+    used = [False] * len(segments)
+
+    for i in range(len(segments)):
+        if used[i]:
             continue
-        
+
+        base = segments[i]
+        cur_perp = base["perp"]
+        cur_start = base["start"]
+        cur_end = base["end"]
+
+        for j in range(i + 1, len(segments)):
+            if used[j]:
+                continue
+
+            s = segments[j]
+
+            # Близко ли по перпендикулярной координате?
+            if abs(s["perp"] - cur_perp) > distance_threshold:
+                continue
+
+            # Есть ли перекрытие/маленький разрыв по основной оси?
+            overlap = min(cur_end, s["end"]) - max(cur_start, s["start"])
+            if overlap < -gap_threshold:
+                # Слишком далеко — не один и тот же отрезок
+                continue
+
+            # Склеиваем этот сегмент
+            used[j] = True
+
+            len1 = max(cur_end - cur_start, 1e-6)
+            len2 = max(s["end"] - s["start"], 1e-6)
+            # Обновляем перпендикулярную координату как взвешенное по длине среднее
+            cur_perp = (cur_perp * len1 + s["perp"] * len2) / (len1 + len2)
+
+            # Расширяем диапазон по основной оси
+            cur_start = min(cur_start, s["start"])
+            cur_end = max(cur_end, s["end"])
+
+        # Добавляем итоговую слитую линию
         if is_horizontal:
-            # Средняя Y-позиция
-            pos = float(np.mean([(l.y1 + l.y2) / 2.0 for l in group]))
-            # сортировка слева направо
-            sorted_group = sorted(group, key=lambda l: min(l.x1, l.x2))
-            
-            current_start = min(sorted_group[0].x1, sorted_group[0].x2)
-            current_end = max(sorted_group[0].x1, sorted_group[0].x2)
-            
-            for line in sorted_group[1:]:
-                line_start = min(line.x1, line.x2)
-                line_end = max(line.x1, line.x2)
-                
-                # Если новая линия начинается недалеко от текущей — склеиваем
-                if line_start <= current_end + gap_threshold:
-                    current_end = max(current_end, line_end)
-                else:
-                    merged.append(Line(x1=current_start, y1=pos,
-                                       x2=current_end, y2=pos))
-                    current_start = line_start
-                    current_end = line_end
-            
-            merged.append(Line(x1=current_start, y1=pos,
-                               x2=current_end, y2=pos))
+            merged_segments.append(
+                Line(
+                    x1=float(cur_start),
+                    y1=float(cur_perp),
+                    x2=float(cur_end),
+                    y2=float(cur_perp),
+                )
+            )
         else:
-            # Вертикальные: средняя X-позиция
-            pos = float(np.mean([(l.x1 + l.x2) / 2.0 for l in group]))
-            # сортировка сверху вниз
-            sorted_group = sorted(group, key=lambda l: min(l.y1, l.y2))
-            
-            current_start = min(sorted_group[0].y1, sorted_group[0].y2)
-            current_end = max(sorted_group[0].y1, sorted_group[0].y2)
-            
-            for line in sorted_group[1:]:
-                line_start = min(line.y1, line.y2)
-                line_end = max(line.y1, line.y2)
-                
-                if line_start <= current_end + gap_threshold:
-                    current_end = max(current_end, line_end)
+            merged_segments.append(
+                Line(
+                    x1=float(cur_perp),
+                    y1=float(cur_start),
+                    x2=float(cur_perp),
+                    y2=float(cur_end),
+                )
+            )
+
+    return merged_segments
+
+
+def snap_line_endpoints(lines: List[Line], snap_threshold: float = 3.0) -> List[Line]:
+    """
+    Подтягивает концы горизонтальных и вертикальных линий друг к другу,
+    чтобы при примыкании образовывался общий узел, но линии оставались раздельными.
+
+    snap_threshold — максимальное расстояние (в пикселях) от конца линии
+                     до другой линии, при котором считаем, что их нужно "склеить".
+    """
+    horizontals: List[Line] = [l for l in lines if l.is_horizontal]
+    verticals: List[Line] = [l for l in lines if l.is_vertical]
+    others: List[Line] = [
+        l for l in lines if not l.is_horizontal and not l.is_vertical
+    ]
+
+    def _vert_x(line: Line) -> float:
+        # X у вертикальной линии практически одинаков у обоих концов,
+        # берём среднее на всякий случай
+        return 0.5 * (line.x1 + line.x2)
+
+    def _horiz_y(line: Line) -> float:
+        return 0.5 * (line.y1 + line.y2)
+
+    # --- Снап концов горизонталей к вертикалям ---
+    for h in horizontals:
+        # концы горизонтальной
+        endpoints = [(0, h.x1, h.y1), (1, h.x2, h.y2)]
+
+        for idx, x_end, y_end in endpoints:
+            best_v = None
+            best_dx = None
+
+            for v in verticals:
+                x_v = _vert_x(v)
+                # диапазон по Y у вертикали
+                y1_v = min(v.y1, v.y2)
+                y2_v = max(v.y1, v.y2)
+
+                # y конца должен попадать в "столбик" вертикали с запасом
+                if y_end < y1_v - snap_threshold or y_end > y2_v + snap_threshold:
+                    continue
+
+                dx = abs(x_end - x_v)
+                if dx <= snap_threshold and (best_dx is None or dx < best_dx):
+                    best_dx = dx
+                    best_v = x_v
+
+            if best_v is not None:
+                # подтягиваем конец горизонтальной к вертикали по X
+                if idx == 0:
+                    h.x1 = best_v
+                    h.y1 = y_end
                 else:
-                    merged.append(Line(x1=pos, y1=current_start,
-                                       x2=pos, y2=current_end))
-                    current_start = line_start
-                    current_end = line_end
-            
-            merged.append(Line(x1=pos, y1=current_start,
-                               x2=pos, y2=current_end))
-    
-    return merged
+                    h.x2 = best_v
+                    h.y2 = y_end
+
+    # --- Снап концов вертикалей к горизонталям ---
+    for v in verticals:
+        endpoints = [(0, v.x1, v.y1), (1, v.x2, v.y2)]
+
+        for idx, x_end, y_end in endpoints:
+            best_h = None
+            best_dy = None
+
+            for h in horizontals:
+                y_h = _horiz_y(h)
+                x1_h = min(h.x1, h.x2)
+                x2_h = max(h.x1, h.x2)
+
+                # x конца вертикали должен попадать в диапазон по X горизонтали
+                if x_end < x1_h - snap_threshold or x_end > x2_h + snap_threshold:
+                    continue
+
+                dy = abs(y_end - y_h)
+                if dy <= snap_threshold and (best_dy is None or dy < best_dy):
+                    best_dy = dy
+                    best_h = y_h
+
+            if best_h is not None:
+                # подтягиваем конец вертикальной к горизонтали по Y
+                if idx == 0:
+                    v.x1 = x_end
+                    v.y1 = best_h
+                else:
+                    v.x2 = x_end
+                    v.y2 = best_h
+
+    return horizontals + verticals + others
 
 
-def export_to_dxf(lines: List[Line], 
-                  output_path: str,
-                  image_width: float,
-                  image_height: float,
-                  scale: float = 10.0) -> str:
+# ============================================================
+# ЭКСПОРТ В DXF
+# ============================================================
+
+def export_to_dxf(
+    lines: List[Line],
+    output_path: str,
+    image_width: float,
+    image_height: float,
+    scale: float = 10.0
+) -> str:
     """
     Экспорт линий в DXF.
-    
+
     Args:
         lines: Список линий в пикселях
         output_path: Путь для сохранения
@@ -388,9 +542,9 @@ def export_to_dxf(lines: List[Line],
         scale: Масштаб (10 = 1px -> 0.1mm)
     """
     # Создаём документ
-    doc = ezdxf.new('R2010')
+    doc = ezdxf.new("R2010")
     doc.units = units.MM
-    
+
     # Слои
     layers = {
         "Контур": 7,
@@ -401,25 +555,25 @@ def export_to_dxf(lines: List[Line],
         "Оси": 1,
         "0": 7,
     }
-    
+
     for name, color in layers.items():
         if name not in doc.layers:
             doc.layers.add(name, color=color)
-    
+
     msp = doc.modelspace()
-    
+
     # Преобразование координат
     def transform(x: float, y: float) -> Tuple[float, float]:
         return (x / scale, (image_height - y) / scale)
-    
+
     # Добавляем линии
     for line in lines:
         start = transform(line.x1, line.y1)
         end = transform(line.x2, line.y2)
-        
+
         layer = line.layer if line.layer in doc.layers else "0"
-        msp.add_line(start, end, dxfattribs={'layer': layer})
-    
+        msp.add_line(start, end, dxfattribs={"layer": layer})
+
     doc.saveas(output_path)
     return output_path
 
@@ -428,17 +582,22 @@ def export_to_dxf(lines: List[Line],
 # ВИЗУАЛИЗАЦИЯ
 # ============================================================
 
-def visualize(image_path: str, lines: List[Line], output_path: str):
-    """Визуализация линий поверх изображения"""
+def visualize(image_path: str, lines: List[Line], output_path: str) -> str:
+    """Визуализация линий поверх исходного изображения."""
     image = cv2.imread(image_path)
-    
+    if image is None:
+        raise ValueError(f"Cannot load image for visualization: {image_path}")
+
     for line in lines:
         color = (0, 0, 255) if line.is_horizontal else (0, 255, 0)
-        cv2.line(image, 
-                (int(line.x1), int(line.y1)), 
-                (int(line.x2), int(line.y2)),
-                color, 2)
-    
+        cv2.line(
+            image,
+            (int(line.x1), int(line.y1)),
+            (int(line.x2), int(line.y2)),
+            color,
+            2,
+        )
+
     cv2.imwrite(output_path, image)
     return output_path
 
@@ -447,59 +606,51 @@ def visualize(image_path: str, lines: List[Line], output_path: str):
 # MAIN
 # ============================================================
 
-def main():
-    parser = argparse.ArgumentParser(description='Vectorize technical drawings to DXF')
-    parser.add_argument('input', help='Input image (PNG, JPG)')
-    parser.add_argument('output', nargs='?', help='Output DXF file')
-    parser.add_argument('--method', choices=['local', 'letr'], default='local',
-                        help='Method: local (Canny+Hough) or letr (HuggingFace)')
-    parser.add_argument('--scale', type=float, default=10.0,
-                        help='Scale: pixels per mm (default: 10)')
-    parser.add_argument('--min-length', type=float, default=35,
-                        help='Minimum line length in pixels')
-    parser.add_argument('--visualize', action='store_true',
-                        help='Save visualization and intermediate steps')
-    
-    args = parser.parse_args()
-    
-    # Определяем выходной путь
-    if args.output is None:
-        args.output = args.input.rsplit('.', 1)[0] + '.dxf'
-    
-    print(f"Input: {args.input}")
-    print(f"Output: {args.output}")
-    print(f"Method: {args.method}")
+def main() -> None:
+    # Используем зашитые параметры
+    input_path = INPUT_IMAGE
+    output_path = OUTPUT_DXF
+    method = METHOD
+    scale = SCALE
+    min_length = MIN_LINE_LENGTH
+    visualize_flag = VISUALIZE
+
+    print(f"Input:  {input_path}")
+    print(f"Output: {output_path}")
+    print(f"Method: {method}")
     print("-" * 40)
-    
+
     # Извлекаем линии
-    if args.method == 'letr':
-        lines, w, h = extract_lines_letr(args.input)
-    else:
+    if method == "local":
         lines, w, h = extract_lines_local(
-            args.input,
-            min_length=args.min_length,
+            input_path,
+            min_length=min_length,
             orthogonal_only=True,
-            debug_steps=args.visualize  # включаем вывод промежуточных картинок, если задан --visualize
+            debug_steps=visualize_flag,  # включаем вывод промежуточных картинок, если VISUALIZE = True
         )
-    
+    else:
+        raise NotImplementedError(
+            f"Метод '{method}' пока не реализован в этом скрипте."
+        )
+
     print(f"Found {len(lines)} lines")
     print(f"  Horizontal: {sum(1 for l in lines if l.is_horizontal)}")
-    print(f"  Vertical: {sum(1 for l in lines if l.is_vertical)}")
-    
+    print(f"  Vertical:   {sum(1 for l in lines if l.is_vertical)}")
+
     # Экспортируем в DXF
-    export_to_dxf(lines, args.output, w, h, scale=args.scale)
-    print(f"\nSaved: {args.output}")
-    
+    export_to_dxf(lines, output_path, w, h, scale=scale)
+    print(f"\nSaved: {output_path}")
+
     # Визуализация итоговых линий поверх исходника
-    if args.visualize:
-        vis_path = args.output.rsplit('.', 1)[0] + '_preview.png'
-        visualize(args.input, lines, vis_path)
+    if visualize_flag:
+        vis_path = output_path.rsplit(".", 1)[0] + "_preview.png"
+        visualize(input_path, lines, vis_path)
         print(f"Preview: {vis_path}")
-    
+
     # Проверка DXF
-    doc = ezdxf.readfile(args.output)
-    print(f"\nDXF info:")
-    print(f"  Version: {doc.dxfversion}")
+    doc = ezdxf.readfile(output_path)
+    print("\nDXF info:")
+    print(f"  Version:  {doc.dxfversion}")
     print(f"  Entities: {len(list(doc.modelspace()))}")
 
 

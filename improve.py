@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 # 1. Читаем картинку и переводим в серый
-img = cv2.imread("test4.png", cv2.IMREAD_COLOR)
+img = cv2.imread("test10.png", cv2.IMREAD_COLOR)
 gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 # 2. Подавляем текстуру бумаги (шум) нелокальным сглаживанием
