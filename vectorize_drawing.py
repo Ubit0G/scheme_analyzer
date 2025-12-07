@@ -15,12 +15,14 @@
 import os
 import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 import cv2
 import numpy as np
 import ezdxf
 from ezdxf import units
+
+from text_extractor import extract_text
 
 
 # ============================================================
@@ -28,7 +30,8 @@ from ezdxf import units
 # ============================================================
 
 INPUT_IMAGE: str = "data/1.png"       
-OUTPUT_DXF: str = "data/plan11000.dxf"     
+OUTPUT_DXF: str = "data/plan11000.dxf"
+OUTPUT_OCR: str = "data/text_clean.png"    
 METHOD: str = "local"                
 SCALE: float = 10.0                   
 MIN_LINE_LENGTH: float = 2.0   
@@ -529,7 +532,8 @@ def export_to_dxf(
     output_path: str,
     image_width: float,
     image_height: float,
-    scale: float = 10.0
+    scale: float = 10.0,
+    text_blocks: Optional[List[dict]] = None,
 ) -> str:
     """
     Экспорт линий в DXF.
@@ -553,6 +557,8 @@ def export_to_dxf(
         "Windows": 3,
         "Размеры": 5,
         "Оси": 1,
+        "Текст": 7,
+        "Text": 7,
         "0": 7,
     }
 
@@ -570,9 +576,45 @@ def export_to_dxf(
     for line in lines:
         start = transform(line.x1, line.y1)
         end = transform(line.x2, line.y2)
-
         layer = line.layer if line.layer in doc.layers else "0"
         msp.add_line(start, end, dxfattribs={"layer": layer})
+
+    # Добавляем текст (если есть)
+    if text_blocks:
+        text_layer = "Текст" if "Текст" in doc.layers else "Text"
+        for block in text_blocks:
+            box = block['box']  # [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]
+            text = block['text'].strip()
+
+            if not text:
+                continue
+
+            # Берём центр bounding box как точку вставки
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            x_center = sum(xs) / len(xs)
+            y_center = sum(ys) / len(ys)
+
+            insert_point = transform(x_center, y_center)
+
+            # Высота текста: подбираем эмпирически (например, 5 мм в DXF = 5 * scale пикселей)
+            # Пример: если на изображении текст ~20px высотой → в DXF: 20 / scale
+            # Но проще задать фиксированную высоту или оценить по размеру box
+            # Оценим высоту как расстояние между верхом и низом:
+            y_min = min(ys)
+            y_max = max(ys)
+            pixel_height = (y_max - y_min)*0.7
+            text_height = max(1.0, pixel_height / scale)  # минимум 1 мм
+
+            from ezdxf.enums import TextEntityAlignment
+
+            msp.add_text(
+                text,
+                dxfattribs={
+                    "layer": text_layer,
+                    "height": text_height,
+                }
+            ).set_placement((insert_point[0], insert_point[1]), align=TextEntityAlignment.MIDDLE_CENTER)
 
     doc.saveas(output_path)
     return output_path
@@ -582,7 +624,7 @@ def export_to_dxf(
 # ВИЗУАЛИЗАЦИЯ
 # ============================================================
 
-def visualize(image_path: str, lines: List[Line], output_path: str) -> str:
+def visualize(image_path: str, lines: List[Line], output_path: str, text_blocks: Optional[List[dict]] = None) -> str:
     """Визуализация линий поверх исходного изображения."""
     image = cv2.imread(image_path)
     if image is None:
@@ -597,6 +639,12 @@ def visualize(image_path: str, lines: List[Line], output_path: str) -> str:
             color,
             2,
         )
+    
+    if text_blocks:
+        for block in text_blocks:
+            box = block['box'] 
+            pts = np.array(box, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(image, [pts], isClosed=True, color=(255, 0, 0), thickness=2)
 
     cv2.imwrite(output_path, image)
     return output_path
@@ -610,6 +658,7 @@ def main() -> None:
     # Используем зашитые параметры
     input_path = INPUT_IMAGE
     output_path = OUTPUT_DXF
+    output_ocr_path = OUTPUT_OCR
     method = METHOD
     scale = SCALE
     min_length = MIN_LINE_LENGTH
@@ -620,10 +669,16 @@ def main() -> None:
     print(f"Method: {method}")
     print("-" * 40)
 
+    # Контейнер текста при обработке ОКР
+    text_blocks = []
+
     # Извлекаем линии
     if method == "local":
+
+        text_blocks = extract_text(input_path, output_ocr_path, lang='ru')
+
         lines, w, h = extract_lines_local(
-            input_path,
+            output_ocr_path,
             min_length=min_length,
             orthogonal_only=True,
             debug_steps=visualize_flag,  # включаем вывод промежуточных картинок, если VISUALIZE = True
@@ -638,13 +693,13 @@ def main() -> None:
     print(f"  Vertical:   {sum(1 for l in lines if l.is_vertical)}")
 
     # Экспортируем в DXF
-    export_to_dxf(lines, output_path, w, h, scale=scale)
+    export_to_dxf(lines, output_path, w, h, scale=scale, text_blocks=text_blocks)
     print(f"\nSaved: {output_path}")
 
     # Визуализация итоговых линий поверх исходника
     if visualize_flag:
         vis_path = output_path.rsplit(".", 1)[0] + "_preview.png"
-        visualize(input_path, lines, vis_path)
+        visualize(input_path, lines, vis_path, text_blocks)
         print(f"Preview: {vis_path}")
 
     # Проверка DXF
