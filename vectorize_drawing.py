@@ -27,8 +27,8 @@ from ezdxf import units
 # КОНСТАНТЫ ПО УМОЛЧАНИЮ 
 # ============================================================
 
-INPUT_IMAGE: str = "test3.png"       
-OUTPUT_DXF: str = "plan11000.dxf"     
+INPUT_IMAGE: str = "data/1.png"       
+OUTPUT_DXF: str = "data/plan11000.dxf"     
 METHOD: str = "local"                
 SCALE: float = 10.0                   
 MIN_LINE_LENGTH: float = 2.0   
